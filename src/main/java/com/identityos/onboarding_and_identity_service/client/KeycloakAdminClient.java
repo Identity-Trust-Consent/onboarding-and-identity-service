@@ -127,6 +127,12 @@ public class KeycloakAdminClient {
             String applicationId,
             String clientId,
             Map<String, Object> submittedFields) {
+        return createApplicationUser(keycloakUsername, externalUsername, password, email, organizationId, applicationId, clientId, submittedFields, true);
+    }
+
+    public String createApplicationUser(String keycloakUsername, String externalUsername, String password,
+            String email, String organizationId, String applicationId, String clientId,
+            Map<String, Object> submittedFields, boolean enabled) {
         String token = requestAdminToken();
         String userId = findUserIdByUsername(token, keycloakUsername);
         if (userId != null) throw new org.springframework.web.server.ResponseStatusException(
@@ -142,7 +148,7 @@ public class KeycloakAdminClient {
                     organizationId,
                     applicationId,
                     clientId,
-                    submittedFields);
+                    submittedFields, enabled);
         } else {
             // Registration must never serve as unauthenticated password recovery.
             throw new org.springframework.web.server.ResponseStatusException(
@@ -287,6 +293,16 @@ public class KeycloakAdminClient {
             throw new IllegalStateException("Keycloak token was not returned");
         }
         return response;
+    }
+
+    public void deleteNewApplicationUser(String userId) {
+        deleteUser(requestAdminToken(), userId);
+    }
+
+    public void setUserEnabled(String userId, boolean enabled) {
+        String token = requestAdminToken();
+        restClient.put().uri("/admin/realms/" + targetRealm + "/users/" + userId)
+                .headers(h -> h.setBearerAuth(token)).body(Map.of("enabled", enabled)).retrieve().toBodilessEntity();
     }
 
     /** Creates/updates only integration-owned clients; never changes another application's client. */
@@ -711,7 +727,7 @@ public class KeycloakAdminClient {
             String organizationId,
             String applicationId,
             String clientId,
-            Map<String, Object> submittedFields) {
+            Map<String, Object> submittedFields, boolean enabled) {
         return createApplicationUserInKeycloak(
                 token,
                 keycloakUsername,
@@ -723,7 +739,7 @@ public class KeycloakAdminClient {
                 organizationId,
                 applicationId,
                 clientId,
-                submittedFields);
+                submittedFields, enabled);
     }
 
     private String createApplicationUserInKeycloak(
@@ -738,9 +754,16 @@ public class KeycloakAdminClient {
             String applicationId,
             String clientId,
             Map<String, Object> submittedFields) {
+        return createApplicationUserInKeycloak(token, keycloakUsername, externalUsername, password, temporaryPassword,
+                passwordSetupRequired, email, organizationId, applicationId, clientId, submittedFields, true);
+    }
+
+    private String createApplicationUserInKeycloak(String token, String keycloakUsername, String externalUsername,
+            String password, boolean temporaryPassword, boolean passwordSetupRequired, String email,
+            String organizationId, String applicationId, String clientId, Map<String, Object> submittedFields, boolean enabled) {
         Map<String, Object> user = new LinkedHashMap<>();
         user.put("username", keycloakUsername);
-        user.put("enabled", true);
+        user.put("enabled", enabled);
         user.put("emailVerified", true);
         user.put("requiredActions", passwordSetupRequired ? List.of("UPDATE_PASSWORD") : List.of());
         if (email != null && !email.isBlank()) {

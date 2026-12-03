@@ -96,6 +96,16 @@ public class IdentityUserRepository {
                 source);
     }
 
+    public void insertGuardian(UUID minorId, com.identityos.onboarding_and_identity_service.dto.GuardianDetails guardian, String minorAadhaarNo) {
+        jdbcTemplate.update("""
+                INSERT INTO parent_guardian (name, email, contact_no, aadhaar_no, minor_aadhaar_no,
+                    uploaded_doc, dob, minor_id, relation_with_minor)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, guardian.name().trim(), guardian.email().trim(), guardian.contactNo(), guardian.aadhaarNo(),
+                minorAadhaarNo, guardian.uploadedDoc(), java.sql.Date.valueOf(guardian.dob()),
+                minorId, guardian.relationWithMinor());
+    }
+
     public void replaceAttributes(UUID identityUserId, Map<String, Object> attributes) {
         if (attributes == null || attributes.isEmpty()) {
             return;

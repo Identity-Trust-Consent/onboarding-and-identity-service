@@ -23,4 +23,14 @@ class DevelopmentVerificationCompatibilityTests {
     assertArrayEquals(new String[]{"alice@example.test"},message.getValue().getTo());
     assertTrue(message.getValue().getText().matches("(?s).*\\d{6}.*"));
   }
+  @Test void emailCodeIsBoundToApplicationAndCannotBeReplayed() {
+    var mail=mock(JavaMailSender.class);var service=new HostedIdentityVerificationService(mail,mock(TrustSignalClient.class),"no-reply@identity-os.local");
+    var sent=service.requestOtp(new HostedIdentityOtpRequest("app_test","email","email","alice@example.test"));
+    var message=ArgumentCaptor.forClass(SimpleMailMessage.class);verify(mail).send(message.capture());
+    var matcher=java.util.regex.Pattern.compile("\\b[0-9]{6}\\b").matcher(message.getValue().getText());
+    assertTrue(matcher.find()); var code=matcher.group();
+    assertFalse(service.verifyOtp(new HostedIdentityOtpVerifyRequest("other_app","email","alice@example.test",code,sent.verificationId())).verified());
+    assertTrue(service.verifyOtp(new HostedIdentityOtpVerifyRequest("app_test","email","alice@example.test",code,sent.verificationId())).verified());
+    assertFalse(service.verifyOtp(new HostedIdentityOtpVerifyRequest("app_test","email","alice@example.test",code,sent.verificationId())).verified());
+  }
 }

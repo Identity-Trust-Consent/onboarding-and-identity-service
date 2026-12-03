@@ -29,20 +29,30 @@ public class HostedIdentityService {
     private final KeycloakAdminClient keycloakAdminClient;
     private final OnboardingAuditService auditService;
     private final TrustSignalClient trustSignalClient;
+    private final org.springframework.mail.javamail.JavaMailSender mailSender;
+    private final String mailFrom;
+    private final String applicationUrl;
 
     public HostedIdentityService(
             OrganizationRepository organizationRepository,
             IdentityUserRepository identityUserRepository,
             KeycloakAdminClient keycloakAdminClient,
             OnboardingAuditService auditService,
-            TrustSignalClient trustSignalClient) {
+            TrustSignalClient trustSignalClient,
+            org.springframework.mail.javamail.JavaMailSender mailSender,
+            @org.springframework.beans.factory.annotation.Value("${organization-registration.mail.from}") String mailFrom,
+            @org.springframework.beans.factory.annotation.Value("${identity-os.guardian.application-url:http://localhost:9091/}") String applicationUrl) {
         this.organizationRepository = organizationRepository;
         this.identityUserRepository = identityUserRepository;
         this.keycloakAdminClient = keycloakAdminClient;
         this.auditService = auditService;
         this.trustSignalClient = trustSignalClient;
+        this.mailSender = mailSender;
+        this.mailFrom = mailFrom;
+        this.applicationUrl = applicationUrl;
     }
 
+    @org.springframework.transaction.annotation.Transactional
     public HostedIdentityAuthResponse register(HostedIdentityRegisterRequest request) {
         ApplicationResponse application = approvedApplication(request.clientId(), request.redirectUri());
         String externalUsername = firstPresent(request.fields(), "username", "email", "mobile");
@@ -56,6 +66,7 @@ public class HostedIdentityService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Password is required.");
         }
 
+        boolean minor = validateMinorRegistration(request);
         externalUsername = externalUsername(application.applicationId(), externalUsername);
         String keycloakUsername = keycloakUsername(application.applicationId(), externalUsername);
         try {
@@ -67,7 +78,19 @@ public class HostedIdentityService {
                     application.organizationId(),
                     application.applicationId(),
                     request.clientId(),
-                    request.fields());
+                    request.fields(), !minor);
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCompletion(int status) {
+                        if (status != STATUS_COMMITTED) {
+                            try { keycloakAdminClient.deleteNewApplicationUser(keycloakUserId); }
+                            catch (RuntimeException error) {
+                                org.slf4j.LoggerFactory.getLogger(HostedIdentityService.class)
+                                    .error("Unable to remove Keycloak user after registration rollback: {}", keycloakUserId, error);
+                            }
+                        }
+                    }
+                });
             HostedIdentityAuthResponse response = new HostedIdentityAuthResponse(
                     true,
                     "Registration completed successfully.",
@@ -77,7 +100,32 @@ public class HostedIdentityService {
                     null,
                     null,
                     null);
-            upsertIdentityUser(application, externalUsername, keycloakUsername, keycloakUserId, email, request.fields(), request.verificationStatus(), "SELF_REGISTRATION");
+            java.util.UUID identityUserId = upsertIdentityUser(application, externalUsername, keycloakUsername, keycloakUserId, email, request.fields(), request.verificationStatus(), "SELF_REGISTRATION", minor);
+            if (minor) {
+                identityUserRepository.insertGuardian(identityUserId, request.guardian(), minorAadhaar(request.fields()));
+                var guardian = request.guardian();
+                String childName = firstPresent(request.fields(), "name", "fullName", "firstName", "username", "email");
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            try {
+                                var message = new org.springframework.mail.SimpleMailMessage();
+                                message.setFrom(mailFrom);
+                                message.setTo(guardian.email());
+                                message.setSubject("Parent or guardian consent requested");
+                                message.setText("Hello " + guardian.name() + ",\n\n" + childName
+                                    + " registered for " + application.applicationName()
+                                    + ". Parent or guardian consent is needed to complete registration. "
+                                    + "Please sign in or register at " + applicationUrl + ".\n\nIdentity OS");
+                                mailSender.send(message);
+                            } catch (RuntimeException error) {
+                                // The registration transaction is already committed; a notification failure
+                                // must not turn a successful registration into an apparent failure.
+                                org.slf4j.LoggerFactory.getLogger(HostedIdentityService.class).error("Guardian notification could not be delivered for user {}", identityUserId, error);
+                            }
+                        }
+                    });
+            }
             auditService.hostedIdentityRegistered(
                     application.organizationId(),
                     application.applicationId(),
@@ -113,6 +161,10 @@ public class HostedIdentityService {
         }
         externalUsername = externalUsername(application.applicationId(), externalUsername);
 
+        var existingIdentity = identityUserRepository.findByApplicationAndUsername(application.applicationId(), externalUsername);
+        if (existingIdentity.isPresent() && !"ACTIVE".equalsIgnoreCase(existingIdentity.get().status())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account is inactive.");
+        }
         JsonNode token;
         try {
             token = authenticateApplicationUser(application.applicationId(), externalUsername, password);
@@ -184,11 +236,15 @@ public class HostedIdentityService {
     public HostedIdentityProfileResponse completeProfile(HostedIdentityProfileCompleteRequest request) {
         ApplicationResponse application = approvedApplication(request.clientId(), null);
         String externalUsername = externalUsername(application.applicationId(), request.username());
+        var existingIdentity = identityUserRepository.findByApplicationAndUsername(application.applicationId(), externalUsername);
+        if (existingIdentity.isPresent() && !"ACTIVE".equalsIgnoreCase(existingIdentity.get().status())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Inactive accounts cannot complete a profile.");
+        }
         Map<String, Object> fields = new LinkedHashMap<>(request.fields());
         fields.put("username", externalUsername);
         String keycloakUsername = keycloakUsername(application.applicationId(), externalUsername);
         String email = stringValue(fields.get("email"));
-        upsertIdentityUser(application, externalUsername, keycloakUsername, null, email, fields, request.verificationStatus(), "PROFILE_COMPLETION");
+        upsertIdentityUser(application, externalUsername, keycloakUsername, null, email, fields, request.verificationStatus(), "PROFILE_COMPLETION", false);
         trustSignalClient.record(
                 externalUsername,
                 application.organizationId(),
@@ -313,7 +369,60 @@ public class HostedIdentityService {
         return detail != null && detail.toLowerCase().contains("account is not fully set up");
     }
 
-    private void upsertIdentityUser(
+    private String minorAadhaar(Map<String, Object> fields) {
+        return firstPresent(fields, "aadhaar", "aadhar", "aadhaar_no", "aadhar_no", "aadhaarNumber", "aadharNumber");
+    }
+
+    private boolean validateMinorRegistration(HostedIdentityRegisterRequest request) {
+        String birth = firstPresent(request.fields(), "date_of_birth", "dateOfBirth", "dob", "birthdate", "birthDate");
+        var schema = organizationRepository.findApprovedSchemaForClient(request.clientId(), "REGISTRATION");
+        if (schema.isPresent()) {
+            try {
+                var root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(schema.get().schemaJson());
+                var configured = root.path("registrationFields");
+                if (!configured.isArray()) configured = root.path("fields");
+                if (configured.isArray()) for (var field : configured) {
+                    String name = field.path("name").asText("");
+                    String normalized = name.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]", "");
+                    if ("date".equalsIgnoreCase(field.path("type").asText()) || java.util.Set.of("dob", "dateofbirth", "birthdate").contains(normalized)) {
+                        String configuredBirth = stringValue(request.fields().get(name));
+                        if (configuredBirth.isBlank() || (!birth.isBlank() && !birth.equals(configuredBirth)))
+                            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The configured date of birth is required and must match.");
+                        birth = configuredBirth;
+                        break;
+                    }
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
+                throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Registration schema is invalid.", exception);
+            }
+        }
+        if (birth.isBlank()) {
+            if (request.guardian() != null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Minor date of birth is required.");
+            return false;
+        }
+        try {
+            java.time.LocalDate date = java.time.LocalDate.parse(birth);
+            if (date.isAfter(java.time.LocalDate.now())) throw new IllegalArgumentException();
+            boolean minor = date.plusYears(18).isAfter(java.time.LocalDate.now());
+            if (minor) {
+                var g = request.guardian();
+                if (g == null || g.name() == null || g.name().isBlank() || g.name().length() > 150
+                    || g.email() == null || !g.email().matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$") || g.email().length() > 255
+                    || g.contactNo() == null || !g.contactNo().matches("[0-9]{10,15}")
+                    || g.aadhaarNo() == null || !g.aadhaarNo().matches("[0-9]{12}")
+                    || !minorAadhaar(request.fields()).matches("[0-9]{12}")
+                    || g.uploadedDoc() == null || g.uploadedDoc().isBlank() || g.uploadedDoc().length() > 2800000
+                    || !("PARENT".equals(g.relationWithMinor()) || "LEGAL_GUARDIAN".equals(g.relationWithMinor()))
+                    || g.dob() == null || java.time.LocalDate.parse(g.dob()).plusYears(18).isAfter(java.time.LocalDate.now()))
+                    throw new IllegalArgumentException();
+            } else if (request.guardian() != null) throw new IllegalArgumentException();
+            return minor;
+        } catch (RuntimeException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid date of birth or parent/guardian details.");
+        }
+    }
+
+    private java.util.UUID upsertIdentityUser(
             ApplicationResponse application,
             String externalUsername,
             String keycloakUsername,
@@ -321,7 +430,7 @@ public class HostedIdentityService {
             String email,
             Map<String, Object> fields,
             Map<String, Object> verificationStatus,
-            String source) {
+            String source, boolean minor) {
         try {
             Map<String, Object> attributes = new java.util.LinkedHashMap<>(fields);
             attributes.keySet().removeIf(name -> name.toLowerCase(java.util.Locale.ROOT)
@@ -335,7 +444,7 @@ public class HostedIdentityService {
                     stringValue(fields.get("firstName")),
                     stringValue(fields.get("lastName")),
                     "APPLICATION_USER",
-                    "ACTIVE",
+                    minor ? "INACTIVE" : "ACTIVE",
                     null,
                     attributes);
             java.util.UUID identityUserId = identityUserRepository.upsertIdentityUser(
@@ -345,6 +454,7 @@ public class HostedIdentityService {
                     keycloakUserId,
                     source);
             identityUserRepository.replaceAttributes(identityUserId, attributes);
+            return identityUserId;
         } catch (RuntimeException exception) {
             System.err.println("Identity OS user table was not updated: " + exception.getMessage());
             throw exception;

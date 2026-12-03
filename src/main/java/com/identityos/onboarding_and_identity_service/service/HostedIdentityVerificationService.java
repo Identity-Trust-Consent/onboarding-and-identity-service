@@ -10,9 +10,6 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
@@ -31,6 +28,7 @@ public class HostedIdentityVerificationService {
     private final Map<String, OtpEntry> otpStore = new ConcurrentHashMap<>();
     private final Map<String, String> verificationKeyById = new ConcurrentHashMap<>();
     private final Map<String, Instant> lastEmailSentAt = new ConcurrentHashMap<>();
+    private final Map<String, Integer> failedAttempts = new ConcurrentHashMap<>();
 
     public HostedIdentityVerificationService(
             JavaMailSender mailSender,
@@ -47,7 +45,7 @@ public class HostedIdentityVerificationService {
         String key = key(request.clientId(), canonicalFieldName(request.fieldName(), request.fieldType()), request.value());
 
         if ("email".equals(fieldType) || "email".equals(fieldName)) {
-            OtpEntry entry = deterministicOtpEntry(key);
+            OtpEntry entry = reusableOtp(key, true);
             String verificationId = verificationIdFor(key, entry);
             String otp = entry.otp();
             otpStore.put(key, entry);
@@ -76,11 +74,6 @@ public class HostedIdentityVerificationService {
         String key = keyForVerification(request);
         OtpEntry entry = otpStore.get(key);
         if (entry == null) {
-            if (isValidDeterministicOtp(key, request.otp())) {
-                removeVerificationId(request.verificationId());
-                recordVerificationSignal(request, true);
-                return new HostedIdentityOtpResponse(true, "Verification completed.", true, request.verificationId());
-            }
             recordVerificationSignal(request, false);
             return new HostedIdentityOtpResponse(false, "Generate OTP again.", false, request.verificationId());
         }
@@ -91,13 +84,18 @@ public class HostedIdentityVerificationService {
             return new HostedIdentityOtpResponse(false, "OTP expired. Generate OTP again.", false, request.verificationId());
         }
         if (!entry.otp().equals(request.otp())) {
-            if (!isValidDeterministicOtp(key, request.otp())) {
-                recordVerificationSignal(request, false);
-                return new HostedIdentityOtpResponse(false, "Invalid OTP.", false, request.verificationId());
+            if (failedAttempts.merge(key, 1, Integer::sum) >= 5) {
+                otpStore.remove(key);
+                removeVerificationId(entry.verificationId());
+                failedAttempts.remove(key);
             }
+            recordVerificationSignal(request, false);
+            return new HostedIdentityOtpResponse(false, "Invalid OTP.", false, request.verificationId());
         }
         otpStore.remove(key);
-        removeVerificationId(request.verificationId());
+        failedAttempts.remove(key);
+        lastEmailSentAt.remove(key);
+        removeVerificationId(entry.verificationId());
         recordVerificationSignal(request, true);
         return new HostedIdentityOtpResponse(true, "Verification completed.", true, request.verificationId());
     }
@@ -170,35 +168,6 @@ public class HostedIdentityVerificationService {
         return true;
     }
 
-    private OtpEntry deterministicOtpEntry(String key) {
-        String verificationId = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
-        return new OtpEntry(deterministicOtp(key, currentOtpWindow()), Instant.now().plusSeconds(OTP_TTL_SECONDS), verificationId);
-    }
-
-    private boolean isValidDeterministicOtp(String key, String otp) {
-        long currentWindow = currentOtpWindow();
-        return deterministicOtp(key, currentWindow).equals(otp)
-                || deterministicOtp(key, currentWindow - 1).equals(otp);
-    }
-
-    private long currentOtpWindow() {
-        return Instant.now().getEpochSecond() / OTP_TTL_SECONDS;
-    }
-
-    private String deterministicOtp(String key, long window) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest((key + ":" + window + ":" + mailFrom).getBytes(StandardCharsets.UTF_8));
-            int value = ((bytes[0] & 0x7f) << 24)
-                    | ((bytes[1] & 0xff) << 16)
-                    | ((bytes[2] & 0xff) << 8)
-                    | (bytes[3] & 0xff);
-            return String.format("%06d", value % 1_000_000);
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is not available.", exception);
-        }
-    }
-
     private OtpEntry reusableOtp(String key, boolean randomOtp) {
         OtpEntry existing = otpStore.get(key);
         if (existing != null && existing.expiresAt().isAfter(Instant.now())) {
@@ -206,6 +175,7 @@ public class HostedIdentityVerificationService {
         }
         String otp = randomOtp ? generateOtp() : DUMMY_AADHAAR_OTP;
         OtpEntry entry = new OtpEntry(otp, Instant.now().plusSeconds(OTP_TTL_SECONDS), UUID.randomUUID().toString());
+        failedAttempts.remove(key);
         otpStore.put(key, entry);
         verificationKeyById.put(entry.verificationId(), key);
         return entry;
@@ -219,9 +189,11 @@ public class HostedIdentityVerificationService {
     private String keyForVerification(HostedIdentityOtpVerifyRequest request) {
         if (request.verificationId() != null && !request.verificationId().isBlank()) {
             String key = verificationKeyById.get(request.verificationId());
-            if (key != null && !key.isBlank()) {
+            if (key != null && key.startsWith(normalize(request.clientId()) + ":")
+                    && key.endsWith(":" + normalize(request.value()))) {
                 return key;
             }
+            return "invalid-verification-id";
         }
         return key(request.clientId(), canonicalFieldName(request.fieldName(), request.fieldName()), request.value());
     }

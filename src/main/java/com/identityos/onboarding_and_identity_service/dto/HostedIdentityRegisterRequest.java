@@ -9,6 +9,7 @@ public record HostedIdentityRegisterRequest(
         @NotBlank String clientId,
         String redirectUri,
         @NotNull Map<String, Object> fields,
-        Map<String, Object> verificationStatus
+        Map<String, Object> verificationStatus,
+        GuardianDetails guardian
 ) {
 }
