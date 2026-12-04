@@ -24,6 +24,8 @@ import java.util.Map;
 
 @Service
 public class HostedIdentityService {
+    @org.springframework.beans.factory.annotation.Autowired
+    private HostedIdentityVerificationService loginVerification;
     private final OrganizationRepository organizationRepository;
     private final IdentityUserRepository identityUserRepository;
     private final KeycloakAdminClient keycloakAdminClient;
@@ -153,6 +155,20 @@ public class HostedIdentityService {
         String externalUsername = firstPresent(request.fields(), "username", "email", "mobile");
         String password = stringValue(request.fields().get("password"));
 
+        var loginSchema = organizationRepository.findApprovedSchemaForClient(request.clientId(), "LOGIN");
+        if (loginSchema.isPresent()) {
+            try {
+                var policy = new com.fasterxml.jackson.databind.ObjectMapper().readTree(loginSchema.get().schemaJson());
+                if (policy == null || !policy.isObject() || (policy.has("mfa") && !policy.path("mfa").isBoolean()))
+                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Published login configuration is invalid.");
+                if (LoginMfaPolicy.requiresMfa(policy)) {
+                    if (!LoginMfaPolicy.isPasswordEmailOtp(policy) || loginVerification == null)
+                        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "This login configuration is unavailable.");
+                    loginVerification.consumeLoginOtp(request.clientId(), externalUsername, stringValue(request.fields().get("email")), stringValue(request.fields().get("emailVerificationId")), loginSchema.get().versionId());
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Published login configuration is invalid.", ex); }
+        }
+
         if (externalUsername.isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Username, email, or mobile is required.");
         }
@@ -198,6 +214,20 @@ public class HostedIdentityService {
                 .map(IdentityUserResponse::subjectId).orElse(null);
         trustSignalClient.recordLogin(response.accessToken(), application.organizationId(), application.applicationId(), canonicalSubject);
         return response;
+    }
+
+    private void rejectUnsupportedMfaLogin(String clientId) {
+        var schema = organizationRepository.findApprovedSchemaForClient(clientId, "LOGIN");
+        if (schema.isEmpty()) return;
+        try {
+            var root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(schema.get().schemaJson());
+            if (root == null || !root.isObject() || (root.has("mfa") && !root.get("mfa").isBoolean()))
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Published login configuration is invalid.");
+            if (LoginMfaPolicy.requiresMfa(root))
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "MFA login is not configured for this authentication flow. Contact your administrator.");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Published login configuration is invalid.", exception);
+        }
     }
 
     public HostedIdentityProfileResponse profile(String clientId, String username) {

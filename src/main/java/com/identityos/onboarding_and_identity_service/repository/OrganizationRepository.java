@@ -418,6 +418,12 @@ public class OrganizationRepository {
             String organizationId,
             String applicationId,
             IdentitySchemaVersionRequest request) {
+        if ("LOGIN".equalsIgnoreCase(request.schemaType()) && Boolean.TRUE.equals(request.submitForApproval())
+                && com.identityos.onboarding_and_identity_service.service.LoginMfaPolicy.requiresMfa(objectMapper.valueToTree(request.schemaJson()))
+                && !com.identityos.onboarding_and_identity_service.service.LoginMfaPolicy.isPasswordEmailOtp(objectMapper.valueToTree(request.schemaJson()))) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                    "MFA login cannot be published until the Keycloak MFA flow is configured and enforced. Save it as a draft.");
+        }
         UUID organizationUuid = jdbcTemplate.queryForObject("""
                 SELECT id FROM organizations WHERE organization_id = ?
                 """, UUID.class, organizationId);
@@ -555,6 +561,22 @@ public class OrganizationRepository {
             default -> "REJECTED";
         };
         UUID versionUuid = UUID.fromString(versionId);
+        if ("APPROVED".equals(versionStatus)) {
+            var candidate = findSchemaVersionByVersionId(versionId)
+                    .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND, "Schema version not found."));
+            if ("LOGIN".equalsIgnoreCase(candidate.schemaType())) {
+                try {
+                    var schema = objectMapper.readTree(candidate.schemaJson());
+                    if (schema == null || !schema.isObject() || (schema.has("mfa") && !schema.path("mfa").isBoolean()))
+                        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT, "Invalid login configuration.");
+                    if (com.identityos.onboarding_and_identity_service.service.LoginMfaPolicy.requiresMfa(schema) && !com.identityos.onboarding_and_identity_service.service.LoginMfaPolicy.isPasswordEmailOtp(schema))
+                        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                                "MFA login cannot be approved until the Keycloak MFA flow is configured and enforced.");
+                } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
+                    throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT, "Invalid login configuration.", exception);
+                }
+            }
+        }
         jdbcTemplate.update("""
                 UPDATE identity_schema_version
                 SET status = ?, published_at = CASE WHEN ? = 'APPROVED' THEN CURRENT_TIMESTAMP ELSE published_at END
