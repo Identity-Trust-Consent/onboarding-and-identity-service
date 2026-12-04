@@ -39,12 +39,16 @@ class GuardianApprovalFlowTests {
    assertEquals(2,requests.size());
   } finally {server.stop(0);}
  }
- @Test void guardianMustProveMailboxBeforeAcceptingNoticeAndActivation() throws Exception {
+ @Test void signedInGuardianCanOpenNoticeDirectlyBeforeAcceptingAndActivation() throws Exception {
+  var paths=new ArrayList<String>();
+  var decisions=new ArrayList<String>();
   var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
   server.createContext("/",exchange->{
    String path=exchange.getRequestURI().getPath();
    String requestBody=new String(exchange.getRequestBody().readAllBytes(),StandardCharsets.UTF_8);
-   String response=path.endsWith("mailbox-verification")?"{\"reference\":\"ref\"}":path.endsWith("decision")?(requestBody.contains("rejected")?"{\"consentStatus\":\"rejected\"}":"{\"consentStatus\":\"accepted\"}"):"{\"id\":\"notice\",\"token\":\"token\",\"activities\":[]}";
+   paths.add(path);
+   if(path.endsWith("decision")) decisions.add(requestBody);
+   String response=path.endsWith("decision")?(requestBody.contains("rejected")?"{\"consentStatus\":\"rejected\"}":"{\"consentStatus\":\"accepted\"}"):"{\"id\":\"notice\",\"token\":\"token\",\"activities\":[]}";
    byte[] bytes=response.getBytes(StandardCharsets.UTF_8);exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);exchange.close();
   });server.start();
   try {
@@ -54,16 +58,11 @@ class GuardianApprovalFlowTests {
    when(db.update(anyString(),any(Object[].class))).thenReturn(1);
    var service=new GuardianApprovalController(db,mail,keycloak,"http://127.0.0.1:"+server.getAddress().getPort(),"template","01234567890123456789012345678901","no-reply@example.test");
    var jwt=Jwt.withTokenValue("token").header("alg","none").subject("parent-id").claim("application_id","app").issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(300)).build();
-   assertThrows(Exception.class,()->service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest("123456")));
    assertThrows(Exception.class,()->service.accept("app",1,jwt,new GuardianApprovalController.DecisionRequest(List.of(7),true)));
+   assertThrows(Exception.class,()->service.notice("other-app",1,jwt,new GuardianApprovalController.CodeRequest(null)));
    verifyNoInteractions(keycloak);
-   service.sendCode("app",1,jwt);var captured=ArgumentCaptor.forClass(SimpleMailMessage.class);verify(mail).send(captured.capture());
-   var matcher=java.util.regex.Pattern.compile("\\b[0-9]{6}\\b").matcher(captured.getValue().getText());assertTrue(matcher.find());
-   String code=matcher.group();
-   String wrongCode=code.equals("000000")?"000001":"000000";
-   assertThrows(Exception.class,()->service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest(wrongCode)));
-   verifyNoInteractions(keycloak);
-   @SuppressWarnings("unchecked") var result=(Map<String,Object>)service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest(code));
+   @SuppressWarnings("unchecked") var result=(Map<String,Object>)service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest(null));
+   verifyNoInteractions(mail);
    @SuppressWarnings("unchecked") var savedGuardian=(Map<String,Object>)result.get("guardian");
    assertEquals("Parent",savedGuardian.get("name"));
    assertEquals("parent@example.test",savedGuardian.get("email"));
@@ -73,17 +72,17 @@ class GuardianApprovalFlowTests {
    assertFalse(result.containsKey("token"));
    service.decline("app",1,jwt);
    verifyNoInteractions(keycloak);
-   service.sendCode("app",1,jwt);
-   var capturedAgain=ArgumentCaptor.forClass(SimpleMailMessage.class);verify(mail,times(2)).send(capturedAgain.capture());
-   var secondMatcher=java.util.regex.Pattern.compile("\\b[0-9]{6}\\b").matcher(capturedAgain.getAllValues().get(1).getText());
-   assertTrue(secondMatcher.find());
-   service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest(secondMatcher.group()));
+   service.notice("app",1,jwt,new GuardianApprovalController.CodeRequest(null));
    assertThrows(Exception.class,()->service.accept("app",1,jwt,new GuardianApprovalController.DecisionRequest(List.of(7),false)));
    verifyNoInteractions(keycloak);
    TransactionSynchronizationManager.initSynchronization();
    try {service.accept("app",1,jwt,new GuardianApprovalController.DecisionRequest(List.of(7),true));}
    finally {TransactionSynchronizationManager.clearSynchronization();}
    verify(keycloak).setUserEnabled("child-keycloak",true);
+   assertTrue(paths.stream().noneMatch(path->path.endsWith("mailbox-verification")));
+   assertEquals(2,decisions.size());
+   assertTrue(decisions.get(1).contains("verifiedGuardian"));
+   assertTrue(decisions.get(1).contains("parent@example.test"));
    verify(db).update(contains("update identity_users set status='ACTIVE'"),any(Object.class));
   } finally {server.stop(0);}
  }

@@ -129,11 +129,7 @@ public class GuardianApprovalController {
     return Map.of("message","Verification code sent to the guardian email address.");
   }
   @PostMapping("/{id}/notice") public synchronized Object notice(@PathVariable String app,@PathVariable long id,@AuthenticationPrincipal Jwt jwt,@RequestBody CodeRequest input) {
-    var g=guardian(app,jwt,id);String k=key(app,jwt,id);var challenge=challenges.get(k);
-    if(challenge==null || challenge.expires().isBefore(Instant.now()) || challenge.failures()>=5) throw denied();
-    if(input.code()==null || !java.security.MessageDigest.isEqual(challenge.code().getBytes(java.nio.charset.StandardCharsets.UTF_8),input.code().getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-      challenges.put(k,new Challenge(challenge.code(),challenge.expires(),challenge.failures()+1));throw denied();
-    }
+    var g=guardian(app,jwt,id);String k=key(app,jwt,id);
     if(template.isBlank() || secret.length()<32) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Guardian consent service is not configured.");
     if(g.get("minor_dob")==null) throw new ResponseStatusException(HttpStatus.CONFLICT,"Minor date of birth is unavailable.");
     String principal=Objects.toString(g.get("minor_email"),"");if(principal.isBlank()) principal=g.get("username").toString();
@@ -161,11 +157,10 @@ public class GuardianApprovalController {
       .header("X-Notice-Token",notice.token()).retrieve().body(Map.class);
     if (!"accepted".equals(decision.get("consentStatus"))) {
       String relation="PARENT".equals(g.get("relation_with_minor"))?"parent":"lawful_guardian";
-      @SuppressWarnings("unchecked") Map<String,Object> verification=consent.post().uri("/api/v1/consent/registration-notices/"+notice.id()+"/mailbox-verification")
-        .header("X-Notice-Token",notice.token()).header("X-Guardian-Service-Secret",secret)
-        .body(Map.of("name",g.get("name"),"email",g.get("email"),"dateOfBirth",g.get("dob").toString(),"relationship",relation)).retrieve().body(Map.class);
       decision=consent.post().uri("/api/v1/consent/registration-notices/"+notice.id()+"/decision")
-        .header("X-Notice-Token",notice.token()).body(Map.of("decision","accepted","selectedRuleIds",input.selectedRuleIds(),"guardianReference",verification.get("reference").toString())).retrieve().body(Map.class);
+        .header("X-Notice-Token",notice.token()).header("X-Guardian-Service-Secret",secret)
+        .body(Map.of("decision","accepted","selectedRuleIds",input.selectedRuleIds(),
+          "verifiedGuardian",Map.of("name",g.get("name"),"email",g.get("email"),"dateOfBirth",g.get("dob").toString(),"relationship",relation,"declaration",input.declaration()))).retrieve().body(Map.class);
     }
     if(!"accepted".equals(decision.get("consentStatus"))) throw new ResponseStatusException(HttpStatus.CONFLICT,"Consent was not accepted.");
     int updated=db.update("update identity_users set status='ACTIVE',updated_at=current_timestamp where id=? and status='INACTIVE'",g.get("minor_id"));
