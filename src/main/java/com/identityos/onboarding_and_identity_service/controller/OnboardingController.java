@@ -100,6 +100,16 @@ public class OnboardingController {
         return ResponseEntity.ok(hostedIdentityVerificationService.requestOtp(request));
     }
 
+    @PostMapping("/identity/login/email-otp/request")
+    public ResponseEntity<HostedIdentityOtpResponse> requestLoginEmailOtp(@RequestBody java.util.Map<String,String> request) {
+        return ResponseEntity.ok(hostedIdentityVerificationService.requestLoginOtp(request.get("clientId"), request.get("username"), request.get("email")));
+    }
+
+    @PostMapping("/identity/login/email-otp/verify")
+    public ResponseEntity<HostedIdentityOtpResponse> verifyLoginEmailOtp(@RequestBody java.util.Map<String,String> request) {
+        return ResponseEntity.ok(hostedIdentityVerificationService.verifyLoginOtp(request.get("clientId"), request.get("username"), request.get("email"), request.get("verificationId"), request.get("otp")));
+    }
+
     @PostMapping("/identity/verification/otp/verify")
     public ResponseEntity<HostedIdentityOtpResponse> verifyHostedIdentityOtp(
             @Valid @RequestBody HostedIdentityOtpVerifyRequest request) {

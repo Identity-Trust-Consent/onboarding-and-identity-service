@@ -29,6 +29,59 @@ public class HostedIdentityVerificationService {
     private final Map<String, String> verificationKeyById = new ConcurrentHashMap<>();
     private final Map<String, Instant> lastEmailSentAt = new ConcurrentHashMap<>();
     private final Map<String, Integer> failedAttempts = new ConcurrentHashMap<>();
+    private final Map<String, LoginOtpEntry> loginOtps = new ConcurrentHashMap<>();
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.identityos.onboarding_and_identity_service.repository.IdentityUserRepository identityUsers;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.identityos.onboarding_and_identity_service.repository.OrganizationRepository organizations;
+
+    public synchronized HostedIdentityOtpResponse requestLoginOtp(String clientId, String username, String email) {
+        if (normalize(clientId).isBlank() || normalize(username).isBlank() || normalize(email).isBlank())
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Unable to verify the supplied account details.");
+        var app = organizations.findApplicationByClientId(clientId).orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Unable to verify the supplied account details."));
+        var user = identityUsers.findByApplicationAndUsername(app.applicationId(), username == null ? "" : username.trim());
+        if (user.isEmpty() || user.get().email() == null || !normalize(user.get().email()).equals(normalize(email)) || !"ACTIVE".equalsIgnoreCase(user.get().status()))
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Unable to verify the supplied account details.");
+        var schema = organizations.findApprovedSchemaForClient(clientId, "LOGIN").orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Login configuration unavailable."));
+        try {
+            if (!LoginMfaPolicy.requiresMfa(new com.fasterxml.jackson.databind.ObjectMapper().readTree(schema.schemaJson())))
+                throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Email verification is not enabled for this login.");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) { throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid login configuration."); }
+        String throttleKey = "login:" + normalize(clientId) + ":" + normalize(username);
+        if (!shouldSendEmail(throttleKey)) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS, "Please wait before requesting another OTP.");
+        String id = UUID.randomUUID().toString(), otp = generateOtp();
+        loginOtps.entrySet().removeIf(e -> e.getValue().expiresAt.isBefore(Instant.now()) || (e.getValue().clientId.equals(normalize(clientId)) && e.getValue().username.equals(normalize(username))));
+        loginOtps.put(id, new LoginOtpEntry(normalize(clientId), normalize(username), normalize(email), schema.versionId(), otp, Instant.now().plusSeconds(OTP_TTL_SECONDS)));
+        try { sendEmailOtp(email, otp); } catch (RuntimeException ex) { loginOtps.remove(id); throw ex; }
+        return new HostedIdentityOtpResponse(true, "Email OTP sent.", false, id);
+    }
+
+    public synchronized HostedIdentityOtpResponse verifyLoginOtp(String clientId, String username, String email, String id, String otp) {
+        LoginOtpEntry entry = id == null ? null : loginOtps.get(id);
+        if (!matches(entry, clientId, username, email) || entry.verified || entry.attempts >= 5) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid or expired verification.");
+        if (!java.security.MessageDigest.isEqual(entry.otp.getBytes(java.nio.charset.StandardCharsets.UTF_8), (otp == null ? "" : otp).getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            if (++entry.attempts >= 5) loginOtps.remove(id);
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid or expired verification.");
+        }
+        entry.verified = true;
+        return new HostedIdentityOtpResponse(true, "Email verified.", true, id);
+    }
+
+    public synchronized void consumeLoginOtp(String clientId, String username, String email, String id, String versionId) {
+        LoginOtpEntry entry = id == null ? null : loginOtps.remove(id);
+        if (!matches(entry, clientId, username, email) || !entry.verified || !entry.versionId.equals(versionId))
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.UNAUTHORIZED, "Verify the email for this login again.");
+    }
+
+    private boolean matches(LoginOtpEntry e, String client, String username, String email) {
+        return e != null && e.expiresAt.isAfter(Instant.now()) && e.clientId.equals(normalize(client)) && e.username.equals(normalize(username)) && e.email.equals(normalize(email));
+    }
+    private static final class LoginOtpEntry {
+        final String clientId, username, email, versionId, otp; final Instant expiresAt; int attempts; boolean verified;
+        LoginOtpEntry(String clientId, String username, String email, String versionId, String otp, Instant expiresAt) {
+            this.clientId=clientId; this.username=username; this.email=email; this.versionId=versionId; this.otp=otp; this.expiresAt=expiresAt;
+        }
+    }
 
     public HostedIdentityVerificationService(
             JavaMailSender mailSender,
