@@ -1,4 +1,6 @@
 spring:
+  config:
+    import: optional:file:./onboarding-and-identity-service/config/application.properties
   application:
     name: onboarding-and-identity-service
   datasource:

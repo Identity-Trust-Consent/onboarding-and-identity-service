@@ -299,6 +299,16 @@ public class KeycloakAdminClient {
         deleteUser(requestAdminToken(), userId);
     }
 
+    /** End exactly the session identified by a verified user token. */
+    public void endUserSession(String sessionId) {
+        try {
+            restClient.delete().uri("/admin/realms/{realm}/sessions/{session}", targetRealm, sessionId)
+                    .headers(h -> h.setBearerAuth(requestAdminToken())).retrieve().toBodilessEntity();
+        } catch (HttpClientErrorException.NotFound alreadyEnded) {
+            // Logout is idempotent.
+        }
+    }
+
     public void setUserEnabled(String userId, boolean enabled) {
         String token = requestAdminToken();
         restClient.put().uri("/admin/realms/" + targetRealm + "/users/" + userId)

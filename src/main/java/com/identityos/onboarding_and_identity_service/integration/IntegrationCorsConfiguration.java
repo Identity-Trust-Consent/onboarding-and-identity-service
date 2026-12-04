@@ -20,6 +20,7 @@ public class IntegrationCorsConfiguration {
       }
       if(!path.startsWith("/api/v1/integration/")) {
         cors.setAllowedOriginPatterns(List.of("http://localhost:*","http://127.0.0.1:*"));
+        if(path.startsWith("/api/v1/onboarding/identity/browser/")) cors.setAllowCredentials(true);
         cors.setAllowedMethods(List.of("GET","POST","PUT","DELETE","OPTIONS"));
         cors.setAllowedHeaders(List.of("*"));return cors;
       }

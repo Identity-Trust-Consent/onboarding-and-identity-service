@@ -43,6 +43,9 @@ public class TrustSignalClient {
     log.debug("Legacy trust event {} excluded from the versioned framework",type);
   }
   public void recordLogin(String accessToken,String organization,String application,String expectedSubject) {
+    recordLogin(accessToken,organization,application,expectedSubject,false);
+  }
+  public void recordLogin(String accessToken,String organization,String application,String expectedSubject,boolean emailOtpVerified) {
     var jwt=decoder.decode(accessToken);
     // Hosted users use a shared OIDC client. Bind its signed subject to the server's identity registry;
     // per-application clients additionally carry tenant/application claims.
@@ -52,9 +55,38 @@ public class TrustSignalClient {
       throw new IllegalStateException("Authenticated identity does not match the trust event tenant/application");
     String session=jwt.getClaimAsString("sid");
     if(session==null || session.isBlank()) { log.warn("Login trust evidence unavailable: token has no session ID");return; }
+    queueSignal(jwt.getSubject(),organization,application,session,"LOGIN_SUCCESS","SUCCESS");
+    if(emailOtpVerified) queueSignal(jwt.getSubject(),organization,application,session,"MFA_VERIFIED","SUCCESS");
+  }
+  public void recordBrowser(String token,String organization,String application,String expectedSubject,boolean recognized,String continuity) {
+    var jwt=decoder.decode(token);
+    if(expectedSubject==null || !expectedSubject.equals(jwt.getSubject()) || jwt.getClaimAsString("sid")==null
+        || (jwt.getClaimAsString("organization_id")!=null && !organization.equals(jwt.getClaimAsString("organization_id")))
+        || (jwt.getClaimAsString("application_id")!=null && !application.equals(jwt.getClaimAsString("application_id"))))
+      throw new IllegalStateException("Browser evidence identity mismatch");
+    if(!Set.of("SUCCESS","FAILED","UNAVAILABLE").contains(continuity)) throw new IllegalArgumentException("Invalid continuity outcome");
+    String session=jwt.getClaimAsString("sid");
+    if(session.isBlank()) throw new IllegalStateException("Browser evidence requires a session");
+    // A user-remembered browser is not an administrator-managed device and its
+    // session binding does not measure device changes over 24 hours. Do not
+    // treat those legacy results as evidence for the managed-device policy.
+    queueSignal(expectedSubject,organization,application,session,"DEVICE_RECOGNIZED","UNAVAILABLE");
+    queueSignal(expectedSubject,organization,application,session,"DEVICE_SESSION_CONTINUITY","UNAVAILABLE");
+  }
+  public void recordNetwork(String token,String organization,String application,String expectedSubject,String address) {
+    var jwt=decoder.decode(token);
+    if(expectedSubject==null || !expectedSubject.equals(jwt.getSubject()) || jwt.getClaimAsString("sid")==null || jwt.getClaimAsString("sid").isBlank()) return;
     UUID id=UUID.randomUUID();
-    var payload=Map.of("eventId",id.toString(),"subjectType","USER","subjectId",jwt.getSubject(),"organizationId",organization,
-      "applicationId",application,"sessionId",session,"signalType","LOGIN_SUCCESS","outcome","SUCCESS","occurredAt",OffsetDateTime.now().toString());
+    var payload=Map.of("eventId",id.toString(),"subjectType","USER","subjectId",expectedSubject,"organizationId",organization,
+      "applicationId",application,"sessionId",jwt.getClaimAsString("sid"),"signalType","APPROVED_NETWORK","outcome","UNAVAILABLE",
+      "metadata",Map.of("sourceIp",address==null?"":address),"occurredAt",OffsetDateTime.now().toString());
+    try { jdbc.update("insert into trust_signal_outbox(event_id,payload) values (?,?::jsonb)",id,mapper.writeValueAsString(payload)); }
+    catch(com.fasterxml.jackson.core.JsonProcessingException | org.springframework.dao.DataAccessException ex) { log.warn("Network evidence could not be queued"); }
+  }
+  private void queueSignal(String subject,String organization,String application,String session,String signalType,String outcome) {
+    UUID id=UUID.randomUUID();
+    var payload=Map.of("eventId",id.toString(),"subjectType","USER","subjectId",subject,"organizationId",organization,
+      "applicationId",application,"sessionId",session,"signalType",signalType,"outcome",outcome,"occurredAt",OffsetDateTime.now().toString());
     try { jdbc.update("insert into trust_signal_outbox(event_id,payload) values (?,?::jsonb)",id,mapper.writeValueAsString(payload)); }
     catch(com.fasterxml.jackson.core.JsonProcessingException ex) { throw new IllegalStateException("Could not serialize trust evidence",ex); }
     catch(org.springframework.dao.DataAccessException unavailable) {

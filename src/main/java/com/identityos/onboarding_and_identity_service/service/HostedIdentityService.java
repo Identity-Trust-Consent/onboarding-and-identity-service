@@ -24,6 +24,7 @@ import java.util.Map;
 
 @Service
 public class HostedIdentityService {
+    public void endUserSession(String sessionId) { keycloakAdminClient.endUserSession(sessionId); }
     @org.springframework.beans.factory.annotation.Autowired
     private HostedIdentityVerificationService loginVerification;
     private final OrganizationRepository organizationRepository;
@@ -151,10 +152,15 @@ public class HostedIdentityService {
     }
 
     public HostedIdentityAuthResponse login(HostedIdentityLoginRequest request) {
+        return login(request, null);
+    }
+
+    public HostedIdentityAuthResponse login(HostedIdentityLoginRequest request, String sourceAddress) {
         ApplicationResponse application = approvedApplication(request.clientId(), request.redirectUri());
         String externalUsername = firstPresent(request.fields(), "username", "email", "mobile");
         String password = stringValue(request.fields().get("password"));
 
+        boolean emailOtpVerified = false;
         var loginSchema = organizationRepository.findApprovedSchemaForClient(request.clientId(), "LOGIN");
         if (loginSchema.isPresent()) {
             try {
@@ -165,6 +171,7 @@ public class HostedIdentityService {
                     if (!LoginMfaPolicy.isPasswordEmailOtp(policy) || loginVerification == null)
                         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "This login configuration is unavailable.");
                     loginVerification.consumeLoginOtp(request.clientId(), externalUsername, stringValue(request.fields().get("email")), stringValue(request.fields().get("emailVerificationId")), loginSchema.get().versionId());
+                    emailOtpVerified = true;
                 }
             } catch (com.fasterxml.jackson.core.JsonProcessingException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Published login configuration is invalid.", ex); }
         }
@@ -212,7 +219,8 @@ public class HostedIdentityService {
                 response);
         String canonicalSubject = identityUserRepository.findByApplicationAndUsername(application.applicationId(), externalUsername)
                 .map(IdentityUserResponse::subjectId).orElse(null);
-        trustSignalClient.recordLogin(response.accessToken(), application.organizationId(), application.applicationId(), canonicalSubject);
+        trustSignalClient.recordLogin(response.accessToken(), application.organizationId(), application.applicationId(), canonicalSubject, emailOtpVerified);
+        trustSignalClient.recordNetwork(response.accessToken(), application.organizationId(), application.applicationId(), canonicalSubject, sourceAddress);
         return response;
     }
 

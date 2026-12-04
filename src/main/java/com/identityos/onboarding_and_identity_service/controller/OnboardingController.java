@@ -77,8 +77,17 @@ public class OnboardingController {
 
     @PostMapping("/identity/login")
     public ResponseEntity<HostedIdentityAuthResponse> loginHostedIdentity(
-            @Valid @RequestBody HostedIdentityLoginRequest request) {
-        return ResponseEntity.ok(hostedIdentityService.login(request));
+            @Valid @RequestBody HostedIdentityLoginRequest request, jakarta.servlet.http.HttpServletRequest httpRequest) {
+        return ResponseEntity.ok(hostedIdentityService.login(request, httpRequest.getRemoteAddr()));
+    }
+
+    @PostMapping("/identity/logout")
+    public ResponseEntity<Void> logoutHostedIdentity(@org.springframework.security.core.annotation.AuthenticationPrincipal org.springframework.security.oauth2.jwt.Jwt jwt) {
+        if (jwt == null || !"identity-os-app-users".equals(jwt.getClaimAsString("azp")) || jwt.getSubject() == null
+                || jwt.getClaimAsString("sid") == null || jwt.getClaimAsString("sid").isBlank())
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.UNAUTHORIZED, "A valid user session is required.");
+        hostedIdentityService.endUserSession(jwt.getClaimAsString("sid"));
+        return ResponseEntity.noContent().build();
     }
 
     @GetMapping("/identity/profile")

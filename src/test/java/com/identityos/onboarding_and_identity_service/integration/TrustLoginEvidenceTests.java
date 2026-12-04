@@ -36,6 +36,17 @@ class TrustLoginEvidenceTests {
     assertThrows(IllegalStateException.class,()->client.recordLogin("token","org","other-app","canonical-subject"));
     verifyNoInteractions(jdbc);
   }
+  @Test void verifiedEmailOtpQueuesMfaForTheSameSignedSession() throws Exception {
+    var jdbc=mock(JdbcTemplate.class); var client=client(jdbc,token().claim("sid","actual-session").build());
+    client.recordLogin("token","org","app","canonical-subject",true);
+    var payload=ArgumentCaptor.forClass(String.class);
+    verify(jdbc,times(2)).update(anyString(),any(UUID.class),payload.capture());
+    var mfa=new ObjectMapper().readTree(payload.getAllValues().get(1));
+    assertEquals("MFA_VERIFIED",mfa.path("signalType").asText());
+    assertEquals("canonical-subject",mfa.path("subjectId").asText());
+    assertEquals("actual-session",mfa.path("sessionId").asText());
+    assertFalse(payload.getAllValues().get(1).contains("token"));
+  }
   @Test void missingSessionIsNotInventedAndOutboxOutageDoesNotFailAnAuthenticatedLogin() {
     var jdbc=mock(JdbcTemplate.class);client(jdbc,token().build()).recordLogin("token","org","app","canonical-subject");
     verifyNoInteractions(jdbc);
